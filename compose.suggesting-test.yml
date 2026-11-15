@@ -1,0 +1,37 @@
+name: docmost-suggesting-v096-test
+
+services:
+  docmost:
+    build: .
+    depends_on:
+      - db
+      - redis
+    environment:
+      APP_URL: http://localhost:3200
+      APP_SECRET: ${SUGGESTING_APP_SECRET:?Set SUGGESTING_APP_SECRET}
+      DATABASE_URL: postgresql://docmost:${SUGGESTING_DB_PASSWORD:?Set SUGGESTING_DB_PASSWORD}@db:5432/docmost
+      REDIS_URL: redis://redis:6379
+    ports:
+      - "127.0.0.1:3200:3000"
+    volumes:
+      - suggesting_storage:/app/data/storage
+
+  db:
+    image: postgres:18
+    environment:
+      POSTGRES_DB: docmost
+      POSTGRES_USER: docmost
+      POSTGRES_PASSWORD: ${SUGGESTING_DB_PASSWORD:?Set SUGGESTING_DB_PASSWORD}
+    volumes:
+      - suggesting_db:/var/lib/postgresql
+
+  redis:
+    image: redis:8
+    command: ["redis-server", "--appendonly", "yes", "--maxmemory-policy", "noeviction"]
+    volumes:
+      - suggesting_redis:/data
+
+volumes:
+  suggesting_storage:
+  suggesting_db:
+  suggesting_redis:

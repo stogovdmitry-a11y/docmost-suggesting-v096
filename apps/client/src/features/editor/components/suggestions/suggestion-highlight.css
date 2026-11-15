@@ -1,0 +1,5 @@
+.page-suggestion-highlight {
+  background: light-dark(#fff2b3, #665016);
+  box-shadow: inset 0 -2px light-dark(#d79a00, #e8bd48);
+  border-radius: 2px;
+}
