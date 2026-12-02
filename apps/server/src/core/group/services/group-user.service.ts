@@ -21,6 +21,7 @@ import {
   IAuditService,
 } from '../../../integrations/audit/audit.service';
 import { dbOrTx } from '@docmost/db/utils';
+import { AccessRevocationService } from '../../../collaboration/access-revocation.service';
 
 @Injectable()
 export class GroupUserService {
@@ -34,6 +35,7 @@ export class GroupUserService {
     private readonly favoriteRepo: FavoriteRepo,
     @InjectKysely() private readonly db: KyselyDB,
     @Inject(AUDIT_SERVICE) private readonly auditService: IAuditService,
+    private readonly revocation: AccessRevocationService,
   ) {}
 
   async getGroupUsers(
@@ -154,6 +156,8 @@ export class GroupUserService {
         );
       }
     });
+
+    await this.revocation.closeWorkspace(workspaceId);
 
     this.auditService.log({
       event: AuditEvent.GROUP_MEMBER_REMOVED,

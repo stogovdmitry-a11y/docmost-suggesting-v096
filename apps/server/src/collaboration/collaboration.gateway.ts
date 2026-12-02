@@ -25,6 +25,7 @@ import { CollabWsAdapter } from './adapter/collab-ws.adapter';
 import {
   CollaborationHandler,
   CollabEventHandlers,
+  closePageSockets,
 } from './collaboration.handler';
 
 @Injectable()
@@ -140,6 +141,20 @@ export class CollaborationGateway {
 
   getDocumentCount() {
     return this.hocuspocus.getDocumentsCount();
+  }
+
+  async closePageConnections(pageId: string): Promise<void> {
+    const documentName = `page.${pageId}`;
+    if (this.redisSync) {
+      await this.redisSync.handleEvent(
+        'closePageConnections',
+        documentName,
+        {},
+        true,
+      );
+    } else {
+      closePageSockets(this.hocuspocus, documentName);
+    }
   }
 
   handleYjsEvent<TName extends keyof CollabEventHandlers>(

@@ -1,10 +1,16 @@
-# Docmost Suggesting for v0.96.0
+# Docmost Suggesting and Page Access for v0.96.0
 
 This repository contains the modified AGPL core source for the Suggesting MVP
 based on the official [Docmost v0.96.0 release](https://github.com/docmost/docmost/tree/v0.96.0)
 (`9b3e5dd3dc21588fa20c02c5b8646d2f46ee73af`). It is an independent
 community modification, not an official Docmost release. See
 [SUGGESTING_MVP.md](SUGGESTING_MVP.md) for its behavior and limits.
+
+This version also adds custom page access controls through **Share > Access**.
+Restricted pages use an allowlist of users and groups with view or edit roles;
+public sharing remains in the Publish tab. The Suggesting feature is retained.
+See [PAGE_ACCESS.md](PAGE_ACCESS.md) for permission rules, verification and known
+limitations.
 
 The public history starts from a fresh source export so that the three
 Enterprise-licensed directories are absent from every commit. The Docker image

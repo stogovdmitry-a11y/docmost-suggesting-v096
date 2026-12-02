@@ -9,10 +9,13 @@ import { CollaborationModule } from '../../collaboration/collaboration.module';
 import { WatcherModule } from '../watcher/watcher.module';
 import { TransclusionModule } from './transclusion/transclusion.module';
 import { LabelModule } from '../label/label.module';
+import { AccessManagementService } from './page-access/access-management.service';
+import { AccessManagementController } from './page-access/access-management.controller';
 
 @Module({
-  controllers: [PageController],
+  controllers: [PageController, AccessManagementController],
   providers: [
+    AccessManagementService,
     PageService,
     PageHistoryService,
     TrashCleanupService,

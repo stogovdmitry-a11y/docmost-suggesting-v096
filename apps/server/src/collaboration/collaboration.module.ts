@@ -16,10 +16,12 @@ import { TransclusionService } from '../core/page/transclusion/transclusion.serv
 import { TransclusionModule } from '../core/page/transclusion/transclusion.module';
 import { StorageModule } from '../integrations/storage/storage.module';
 import { EnvironmentModule } from '../integrations/environment/environment.module';
+import { AccessRevocationService } from './access-revocation.service';
 
 @Module({
   providers: [
     CollaborationGateway,
+    AccessRevocationService,
     AuthenticationExtension,
     PersistenceExtension,
     LoggerExtension,
@@ -28,7 +30,7 @@ import { EnvironmentModule } from '../integrations/environment/environment.modul
     CollaborationHandler,
     TransclusionService,
   ],
-  exports: [CollaborationGateway],
+  exports: [CollaborationGateway, AccessRevocationService],
   imports: [
     TokenModule,
     WatcherModule,

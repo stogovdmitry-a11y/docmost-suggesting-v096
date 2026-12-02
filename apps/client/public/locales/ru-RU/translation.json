@@ -1491,5 +1491,11 @@
   "Selected": "Выделено",
   "Replacement": "Замена",
   "Send suggestion": "Отправить предложение",
-  "Suggestion pending review": "Предложение ожидает рассмотрения"
+  "Suggestion pending review": "Предложение ожидает рассмотрения",
+  "Page access": "Доступ к странице",
+  "Page access applies only to members of this space.": "Права на страницу действуют только для участников этого пространства.",
+  "Failed to load page permissions": "Не удалось загрузить права доступа к странице",
+  "Failed to update page permissions": "Не удалось изменить права доступа к странице",
+  "Access to this page is also restricted by a parent page.": "Доступ к странице также ограничен настройками родительской страницы.",
+  "All space members can access this page according to their space role.": "Все участники пространства имеют доступ к странице согласно своей роли в пространстве."
 }

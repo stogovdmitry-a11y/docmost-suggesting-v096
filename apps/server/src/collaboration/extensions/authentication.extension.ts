@@ -1,4 +1,8 @@
-import { Extension, onAuthenticatePayload } from '@hocuspocus/server';
+import {
+  Extension,
+  onAuthenticatePayload,
+  beforeHandleMessagePayload,
+} from '@hocuspocus/server';
 import {
   Injectable,
   Logger,
@@ -27,6 +31,40 @@ export class AuthenticationExtension implements Extension {
     private readonly spaceMemberRepo: SpaceMemberRepo,
     private readonly pagePermissionRepo: PagePermissionRepo,
   ) {}
+
+  async beforeHandleMessage(data: beforeHandleMessagePayload) {
+    const userId = data.context?.user?.id;
+    const workspaceId = data.context?.user?.workspaceId;
+    const page = await this.pageRepo.findById(getPageId(data.documentName));
+    const user =
+      userId && workspaceId
+        ? await this.userRepo.findById(userId, workspaceId)
+        : null;
+    if (
+      !page ||
+      !user ||
+      isUserDisabled(user) ||
+      page.workspaceId !== workspaceId
+    ) {
+      data.connection.close();
+      throw new UnauthorizedException();
+    }
+    const role = findHighestUserSpaceRole(
+      await this.spaceMemberRepo.getUserSpaceRoles(user.id, page.spaceId),
+    );
+    const permission = await this.pagePermissionRepo.canUserEditPage(
+      user.id,
+      page.id,
+    );
+    if (!role || (permission.hasAnyRestriction && !permission.canAccess)) {
+      data.connection.close();
+      throw new UnauthorizedException();
+    }
+    data.connection.readOnly =
+      !!page.deletedAt ||
+      role === SpaceRole.READER ||
+      (permission.hasAnyRestriction && !permission.canEdit);
+  }
 
   async onAuthenticate(data: onAuthenticatePayload) {
     const { documentName, token } = data;
@@ -83,7 +121,7 @@ export class AuthenticationExtension implements Extension {
         throw new UnauthorizedException();
       }
 
-      if (!canEdit) {
+      if (!canEdit || userSpaceRole === SpaceRole.READER) {
         data.connectionConfig.readOnly = true;
         this.logger.debug(
           `User ${user.id} granted readonly access to restricted page: ${pageId}`,

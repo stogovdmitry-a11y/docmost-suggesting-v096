@@ -7,6 +7,7 @@ import {
   SpaceCaslSubject,
 } from '../../casl/interfaces/space-ability.type';
 import { SpaceRepo } from '@docmost/db/repos/space/space.repo';
+import { KyselyTransaction } from '@docmost/db/types/kysely.types';
 
 @Injectable()
 export class PageAccessService {
@@ -21,9 +22,17 @@ export class PageAccessService {
    * If page has restrictions: page-level permission determines access.
    * If no restrictions: space-level permission determines access.
    */
-  async validateCanView(page: Page, user: User): Promise<void> {
+  async validateCanView(
+    page: Page,
+    user: User,
+    trx?: KyselyTransaction,
+  ): Promise<void> {
     // TODO: cache by pageId and userId.
-    const ability = await this.spaceAbility.createForUser(user, page.spaceId);
+    const ability = await this.spaceAbility.createForUser(
+      user,
+      page.spaceId,
+      trx,
+    );
 
     // User must be at least a space member
     if (ability.cannot(SpaceCaslAction.Read, SpaceCaslSubject.Page)) {
@@ -33,6 +42,7 @@ export class PageAccessService {
     const canAccess = await this.pagePermissionRepo.canUserAccessPage(
       user.id,
       page.id,
+      trx,
     );
     if (!canAccess) {
       throw new ForbiddenException();
@@ -61,23 +71,27 @@ export class PageAccessService {
     }
 
     return {
-      canEdit: hasAnyRestriction
-        ? canEdit
-        : ability.can(SpaceCaslAction.Edit, SpaceCaslSubject.Page),
+      canEdit:
+        ability.can(SpaceCaslAction.Edit, SpaceCaslSubject.Page) &&
+        (!hasAnyRestriction || canEdit),
       hasRestriction: hasAnyRestriction,
     };
   }
 
   /**
    * Validate user can edit page, throws ForbiddenException if not.
-   * If page has restrictions: page-level writer permission determines access.
-   * If no restrictions: space-level edit permission determines access.
+   * Requires space-level edit permission as well as any page restriction.
    */
   async validateCanEdit(
     page: Page,
     user: User,
+    trx?: KyselyTransaction,
   ): Promise<{ hasRestriction: boolean }> {
-    const ability = await this.spaceAbility.createForUser(user, page.spaceId);
+    const ability = await this.spaceAbility.createForUser(
+      user,
+      page.spaceId,
+      trx,
+    );
 
     // User must be at least a space member
     if (ability.cannot(SpaceCaslAction.Read, SpaceCaslSubject.Page)) {
@@ -85,16 +99,15 @@ export class PageAccessService {
     }
 
     const { hasAnyRestriction, canEdit } =
-      await this.pagePermissionRepo.canUserEditPage(user.id, page.id);
+      await this.pagePermissionRepo.canUserEditPage(user.id, page.id, trx);
+
+    if (ability.cannot(SpaceCaslAction.Edit, SpaceCaslSubject.Page)) {
+      throw new ForbiddenException();
+    }
 
     if (hasAnyRestriction) {
       // Page has restrictions - use page-level permission
       if (!canEdit) {
-        throw new ForbiddenException();
-      }
-    } else {
-      // No restrictions - use space-level permission
-      if (ability.cannot(SpaceCaslAction.Edit, SpaceCaslSubject.Page)) {
         throw new ForbiddenException();
       }
     }

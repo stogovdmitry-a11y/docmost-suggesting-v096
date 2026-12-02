@@ -1,6 +1,4 @@
-import { Inject, Injectable } from '@nestjs/common';
-import { CACHE_MANAGER } from '@nestjs/cache-manager';
-import { Cache } from 'cache-manager';
+import { Injectable } from '@nestjs/common';
 import { InjectKysely } from 'nestjs-kysely';
 import { KyselyDB, KyselyTransaction } from '@docmost/db/types/kysely.types';
 import { dbOrTx } from '@docmost/db/utils';
@@ -19,11 +17,6 @@ import {
   executeWithCursorPagination,
 } from '@docmost/db/pagination/cursor-pagination';
 import { PagePermissionMember } from './types/page-permission.types';
-import { withCache } from '../../../common/helpers/with-cache';
-import {
-  CacheKey,
-  PERMISSION_CACHE_TTL_MS,
-} from '../../../common/helpers/cache-keys';
 
 export { PagePermissionMember } from './types/page-permission.types';
 
@@ -32,7 +25,6 @@ export class PagePermissionRepo {
   constructor(
     @InjectKysely() private readonly db: KyselyDB,
     private readonly groupRepo: GroupRepo,
-    @Inject(CACHE_MANAGER) private readonly cacheManager: Cache,
   ) {}
 
   async findPageAccessByPageId(
@@ -323,7 +315,10 @@ export class PagePermissionRepo {
     return result;
   }
 
-  async findRestrictedAncestor(pageId: string): Promise<
+  async findRestrictedAncestor(
+    pageId: string,
+    excludeSelf = false,
+  ): Promise<
     | {
         pageAccessId: string;
         pageId: string;
@@ -361,6 +356,7 @@ export class PagePermissionRepo {
         'pageAccess.accessLevel',
         'ancestors.depth',
       ])
+      .$if(excludeSelf, (qb) => qb.where('ancestors.depth', '>', 0))
       .orderBy('ancestors.depth', 'asc')
       .executeTakeFirst();
   }
@@ -368,8 +364,12 @@ export class PagePermissionRepo {
   /**
    * Check if user can access a page by verifying they have permission on ALL restricted ancestors.
    */
-  async canUserAccessPage(userId: string, pageId: string): Promise<boolean> {
-    const { canAccess } = await this.canUserEditPage(userId, pageId);
+  async canUserAccessPage(
+    userId: string,
+    pageId: string,
+    trx?: KyselyTransaction,
+  ): Promise<boolean> {
+    const { canAccess } = await this.canUserEditPage(userId, pageId, trx);
     return canAccess;
   }
 
@@ -383,20 +383,18 @@ export class PagePermissionRepo {
   async canUserEditPage(
     userId: string,
     pageId: string,
+    trx?: KyselyTransaction,
   ): Promise<{
     hasAnyRestriction: boolean;
     canAccess: boolean;
     canEdit: boolean;
   }> {
-    return withCache(
-      this.cacheManager,
-      CacheKey.PAGE_CAN_EDIT(userId, pageId),
-      PERMISSION_CACHE_TTL_MS,
-      async () => {
-        const result = await sql<{
-          canAccess: boolean | null;
-          canEdit: boolean | null;
-        }>`
+    // Permission changes can affect arbitrary descendants and group members.
+    // Read current state rather than serving a stale grant after revocation.
+    const result = await sql<{
+      canAccess: boolean | null;
+      canEdit: boolean | null;
+    }>`
           WITH RECURSIVE ancestors AS (
             SELECT id AS ancestor_id, parent_page_id, 0 AS depth
             FROM pages
@@ -419,19 +417,17 @@ export class PagePermissionRepo {
                 SELECT gu.group_id FROM group_users gu WHERE gu.user_id = ${userId}::uuid
               )
             )
-        `.execute(this.db);
+        `.execute(dbOrTx(this.db, trx));
 
-        const row = result.rows[0];
-        if (!row || row.canAccess === null) {
-          return { hasAnyRestriction: false, canAccess: true, canEdit: true };
-        }
-        return {
-          hasAnyRestriction: true,
-          canAccess: row.canAccess,
-          canEdit: row.canAccess && (row.canEdit ?? false),
-        };
-      },
-    );
+    const row = result.rows[0];
+    if (!row || row.canAccess === null) {
+      return { hasAnyRestriction: false, canAccess: true, canEdit: true };
+    }
+    return {
+      hasAnyRestriction: true,
+      canAccess: row.canAccess,
+      canEdit: row.canAccess && (row.canEdit ?? false),
+    };
   }
 
   /**

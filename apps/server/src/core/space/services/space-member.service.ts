@@ -20,6 +20,7 @@ import { WatcherRepo } from '@docmost/db/repos/watcher/watcher.repo';
 import { FavoriteRepo } from '@docmost/db/repos/favorite/favorite.repo';
 import { executeTx } from '@docmost/db/utils';
 import { AuditEvent, AuditResource } from '../../../common/events/audit-events';
+import { AccessRevocationService } from '../../../collaboration/access-revocation.service';
 import {
   AUDIT_SERVICE,
   IAuditService,
@@ -35,6 +36,7 @@ export class SpaceMemberService {
     private favoriteRepo: FavoriteRepo,
     @InjectKysely() private readonly db: KyselyDB,
     @Inject(AUDIT_SERVICE) private readonly auditService: IAuditService,
+    private readonly revocation: AccessRevocationService,
   ) {}
 
   async addUserToSpace(
@@ -283,6 +285,8 @@ export class SpaceMemberService {
       return { space, spaceMember };
     });
 
+    await this.revocation.closeSpace(dto.spaceId);
+
     this.auditService.log({
       event: AuditEvent.SPACE_MEMBER_REMOVED,
       resourceType: AuditResource.SPACE_MEMBER,
@@ -357,6 +361,8 @@ export class SpaceMemberService {
     if (!result.changed) {
       return;
     }
+
+    await this.revocation.closeSpace(dto.spaceId);
 
     const { space, spaceMember } = result;
 

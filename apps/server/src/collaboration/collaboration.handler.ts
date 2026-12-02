@@ -14,6 +14,17 @@ export type CollabEventHandlers = ReturnType<
   CollaborationHandler['getHandlers']
 >;
 
+export function closePageSockets(hocuspocus: Hocuspocus, documentName: string) {
+  const document = hocuspocus.documents.get(documentName);
+  if (!document) return;
+  for (const connection of [...document.connections.keys()]) {
+    // Close the document immediately, then its socket so authorized clients
+    // reconnect and authenticate again instead of remaining silently offline.
+    connection.close();
+    connection.webSocket.close(1000, 'Page permissions changed');
+  }
+}
+
 @Injectable()
 export class CollaborationHandler {
   private readonly logger = new Logger(CollaborationHandler.name);
@@ -22,6 +33,10 @@ export class CollaborationHandler {
 
   getHandlers(hocuspocus: Hocuspocus) {
     return {
+      closePageConnections: async (documentName: string, _payload: {}) => {
+        // The document owner closes both local and Redis-proxied sessions.
+        closePageSockets(hocuspocus, documentName);
+      },
       alterState: async (documentName: string, payload: { pageId: string }) => {
         // dummy
         // this.logger.log('Processing', documentName, payload);

@@ -45,6 +45,7 @@ import { ShareRepo } from '@docmost/db/repos/share/share.repo';
 import { PublicSpaceRepo } from '@docmost/db/repos/public-space/public-space.repo';
 import { WatcherRepo } from '@docmost/db/repos/watcher/watcher.repo';
 import { FavoriteRepo } from '@docmost/db/repos/favorite/favorite.repo';
+import { AccessRevocationService } from '../../../collaboration/access-revocation.service';
 import { AuditEvent, AuditResource } from '../../../common/events/audit-events';
 import {
   AUDIT_SERVICE,
@@ -75,6 +76,7 @@ export class WorkspaceService {
     @InjectQueue(QueueName.AI_QUEUE) private aiQueue: Queue,
     @Inject(AUDIT_SERVICE) private readonly auditService: IAuditService,
     private userSessionRepo: UserSessionRepo,
+    private readonly revocation: AccessRevocationService,
   ) {}
 
   async findById(workspaceId: string) {
@@ -908,6 +910,7 @@ export class WorkspaceService {
       return user;
     });
 
+    await this.revocation.closeWorkspace(workspaceId);
     this.auditService.log({
       event: AuditEvent.USER_DEACTIVATED,
       resourceType: AuditResource.USER,
@@ -1032,6 +1035,7 @@ export class WorkspaceService {
       return user;
     });
 
+    await this.revocation.closeWorkspace(workspaceId);
     this.auditService.log({
       event: AuditEvent.USER_DELETED,
       resourceType: AuditResource.USER,

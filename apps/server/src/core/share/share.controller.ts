@@ -55,7 +55,15 @@ export class ShareController {
     @AuthUser() user: User,
     @Body() pagination: PaginationOptions,
   ) {
-    return this.shareRepo.getShares(user.id, pagination);
+    const result = await this.shareRepo.getShares(user.id, pagination);
+    const accessible = new Set(
+      await this.pagePermissionRepo.filterAccessiblePageIds({
+        userId: user.id,
+        pageIds: result.items.map((share) => share.pageId),
+      }),
+    );
+    result.items = result.items.filter((share) => accessible.has(share.pageId));
+    return result;
   }
 
   @Public()
@@ -97,6 +105,10 @@ export class ShareController {
     });
 
     if (!share) {
+      throw new NotFoundException('Share not found');
+    }
+
+    if (await this.pagePermissionRepo.hasRestrictedAncestor(share.pageId)) {
       throw new NotFoundException('Share not found');
     }
 

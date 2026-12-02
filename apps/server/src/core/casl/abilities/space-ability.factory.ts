@@ -7,6 +7,7 @@ import {
 import { SpaceRole } from '../../../common/helpers/types/permission';
 import { User } from '@docmost/db/types/entity.types';
 import { SpaceMemberRepo } from '@docmost/db/repos/space/space-member.repo';
+import { KyselyTransaction } from '@docmost/db/types/kysely.types';
 import {
   SpaceCaslAction,
   ISpaceAbility,
@@ -17,10 +18,11 @@ import { findHighestUserSpaceRole } from '@docmost/db/repos/space/utils';
 @Injectable()
 export default class SpaceAbilityFactory {
   constructor(private readonly spaceMemberRepo: SpaceMemberRepo) {}
-  async createForUser(user: User, spaceId: string) {
+  async createForUser(user: User, spaceId: string, trx?: KyselyTransaction) {
     const userSpaceRoles = await this.spaceMemberRepo.getUserSpaceRoles(
       user.id,
       spaceId,
+      trx,
     );
 
     const userSpaceRole = findHighestUserSpaceRole(userSpaceRoles);

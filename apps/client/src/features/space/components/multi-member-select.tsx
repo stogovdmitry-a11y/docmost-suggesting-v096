@@ -11,6 +11,7 @@ import { useTranslation } from "react-i18next";
 interface MultiMemberSelectProps {
   value?: string[];
   onChange: (value: string[]) => void;
+  withinPortal?: boolean;
 }
 
 const renderMultiSelectOption: MultiSelectProps["renderOption"] = ({
@@ -26,15 +27,23 @@ const renderMultiSelectOption: MultiSelectProps["renderOption"] = ({
     )}
     {option["type"] === "group" && <IconGroupCircle />}
     <div>
-      <Text size="sm" lineClamp={1}>{option.label}</Text>
+      <Text size="sm" lineClamp={1}>
+        {option.label}
+      </Text>
       {option["type"] === "user" && option["email"] && (
-        <Text size="xs" c="dimmed" lineClamp={1}>{option["email"]}</Text>
+        <Text size="xs" c="dimmed" lineClamp={1}>
+          {option["email"]}
+        </Text>
       )}
     </div>
   </Group>
 );
 
-export function MultiMemberSelect({ value, onChange }: MultiMemberSelectProps) {
+export function MultiMemberSelect({
+  value,
+  onChange,
+  withinPortal = true,
+}: MultiMemberSelectProps) {
   const { t } = useTranslation();
   const [searchValue, setSearchValue] = useState("");
   const [debouncedQuery] = useDebouncedValue(searchValue, 500);
@@ -64,14 +73,14 @@ export function MultiMemberSelect({ value, onChange }: MultiMemberSelectProps) {
 
       // Create fresh data structure based on current search results
       const newData = [];
-      
+
       if (userItems && userItems.length > 0) {
         newData.push({
           group: t("Select a user"),
           items: userItems,
         });
       }
-      
+
       if (groupItems && groupItems.length > 0) {
         newData.push({
           group: t("Select a group"),
@@ -85,6 +94,7 @@ export function MultiMemberSelect({ value, onChange }: MultiMemberSelectProps) {
 
   return (
     <MultiSelect
+      comboboxProps={{ withinPortal }}
       data={data}
       value={value}
       renderOption={renderMultiSelectOption}

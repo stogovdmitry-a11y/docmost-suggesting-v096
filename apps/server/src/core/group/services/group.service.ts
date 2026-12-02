@@ -21,6 +21,7 @@ import { executeTx } from '@docmost/db/utils';
 import { InjectKysely } from 'nestjs-kysely';
 import { AuditEvent, AuditResource } from '../../../common/events/audit-events';
 import { diffAuditTrackedFields } from '../../../common/helpers';
+import { AccessRevocationService } from '../../../collaboration/access-revocation.service';
 import {
   AUDIT_SERVICE,
   IAuditService,
@@ -38,6 +39,7 @@ export class GroupService {
     private readonly favoriteRepo: FavoriteRepo,
     @InjectKysely() private readonly db: KyselyDB,
     @Inject(AUDIT_SERVICE) private readonly auditService: IAuditService,
+    private readonly revocation: AccessRevocationService,
   ) {}
 
   async getGroupInfo(groupId: string, workspaceId: string): Promise<Group> {
@@ -199,6 +201,8 @@ export class GroupService {
         );
       }
     });
+
+    await this.revocation.closeWorkspace(workspaceId);
 
     this.auditService.log({
       event: AuditEvent.GROUP_DELETED,

@@ -8,7 +8,6 @@ import { SpaceRole } from '../common/helpers/types/permission';
 import {
   TREE_EVENTS,
   WS_SPACE_RESTRICTION_CACHE_PREFIX,
-  WS_CACHE_TTL_MS,
   getSpaceRoomName,
   getUserRoomName,
 } from './ws.utils';
@@ -176,19 +175,9 @@ export class WsService {
   }
 
   private async spaceHasRestrictions(spaceId: string): Promise<boolean> {
-    const cacheKey = `${WS_SPACE_RESTRICTION_CACHE_PREFIX}${spaceId}`;
-
-    const cached = await this.cacheManager.get<boolean>(cacheKey);
-    if (cached !== undefined && cached !== null) {
-      return cached;
-    }
-
-    const hasRestrictions =
-      await this.pagePermissionRepo.hasRestrictedPagesInSpace(spaceId);
-
-    await this.cacheManager.set(cacheKey, hasRestrictions, WS_CACHE_TTL_MS);
-
-    return hasRestrictions;
+    // Never broadcast based on a cached "no restrictions" answer after a
+    // page becomes restricted in this or another application instance.
+    return this.pagePermissionRepo.hasRestrictedPagesInSpace(spaceId);
   }
 
   private extractPageId(data: any): string | null {
