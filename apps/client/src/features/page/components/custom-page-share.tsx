@@ -24,7 +24,7 @@ export function CustomPageShare({ readOnly }: { readOnly?: boolean }) {
           leftSection={
             <Indicator
               color={page?.permissions?.hasRestriction ? "red" : "green"}
-              disabled={!page?.permissions?.hasRestriction && !share}
+              disabled={!page?.permissions?.hasRestriction && !share?.isPublic}
               offset={5}
               withBorder
             >

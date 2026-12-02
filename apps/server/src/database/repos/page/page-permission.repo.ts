@@ -9,9 +9,8 @@ import {
   PagePermission,
 } from '@docmost/db/types/entity.types';
 import { PaginationOptions } from '@docmost/db/pagination/pagination-options';
-import { ExpressionBuilder, sql, SqlBool } from 'kysely';
+import { sql } from 'kysely';
 import { GroupRepo } from '@docmost/db/repos/group/group.repo';
-import { DB } from '@docmost/db/types/db';
 import {
   CursorPaginationResult,
   executeWithCursorPagination,
@@ -315,546 +314,132 @@ export class PagePermissionRepo {
     return result;
   }
 
-  async findRestrictedAncestor(
-    pageId: string,
-    excludeSelf = false,
-  ): Promise<
-    | {
-        pageAccessId: string;
-        pageId: string;
-        accessLevel: string;
-        depth: number;
-      }
-    | undefined
-  > {
-    return this.db
-      .withRecursive('ancestors', (qb) =>
-        qb
-          .selectFrom('pages')
-          .select([
-            'pages.id as ancestorId',
-            'pages.parentPageId',
-            sql<number>`0`.as('depth'),
-          ])
-          .where('pages.id', '=', pageId)
-          .unionAll((eb) =>
-            eb
-              .selectFrom('pages')
-              .innerJoin('ancestors', 'ancestors.parentPageId', 'pages.id')
-              .select([
-                'pages.id as ancestorId',
-                'pages.parentPageId',
-                sql<number>`ancestors.depth + 1`.as('depth'),
-              ]),
-          ),
+  /** Nearest explicit rule. Missing row means inherit; an open row ends inheritance. */
+  async findEffectivePageAccess(pageId: string, excludeSelf = false) {
+    const result = await sql<{
+      pageAccessId: string;
+      pageId: string;
+      accessLevel: string;
+      depth: number;
+    }>`
+      WITH RECURSIVE ancestors AS (
+        SELECT id, parent_page_id, 0 AS depth FROM pages WHERE id = ${pageId}::uuid
+        UNION ALL
+        SELECT p.id, p.parent_page_id, a.depth + 1
+        FROM pages p JOIN ancestors a ON a.parent_page_id = p.id
       )
-      .selectFrom('ancestors')
-      .innerJoin('pageAccess', 'pageAccess.pageId', 'ancestors.ancestorId')
-      .select([
-        'pageAccess.id as pageAccessId',
-        'pageAccess.pageId',
-        'pageAccess.accessLevel',
-        'ancestors.depth',
-      ])
-      .$if(excludeSelf, (qb) => qb.where('ancestors.depth', '>', 0))
-      .orderBy('ancestors.depth', 'asc')
-      .executeTakeFirst();
+      SELECT pa.id AS "pageAccessId", pa.page_id AS "pageId",
+             pa.access_level AS "accessLevel", a.depth
+      FROM ancestors a JOIN page_access pa ON pa.page_id = a.id
+      WHERE a.depth >= ${excludeSelf ? 1 : 0}
+      ORDER BY a.depth LIMIT 1
+    `.execute(this.db);
+    return result.rows[0];
   }
 
-  /**
-   * Check if user can access a page by verifying they have permission on ALL restricted ancestors.
-   */
+  /** All internal access surfaces use the same nearest-rule calculation. Space roles
+   * are checked by the caller and can never be elevated by a page rule. */
+  private async accessLevels(
+    pageIds: string[],
+    userId: string,
+    trx?: KyselyTransaction,
+  ) {
+    if (!pageIds.length) return [];
+    const result = await sql<{
+      id: string;
+      hasDirectRestriction: boolean;
+      hasInheritedRestriction: boolean;
+      hasAnyRestriction: boolean;
+      canAccess: boolean;
+      canEdit: boolean;
+    }>`
+      WITH RECURSIVE ancestors AS (
+        SELECT id AS page_id, id AS ancestor_id, parent_page_id, 0 AS depth
+        FROM pages WHERE id = ANY(${pageIds}::uuid[])
+        UNION ALL
+        SELECT a.page_id, p.id, p.parent_page_id, a.depth + 1
+        FROM pages p JOIN ancestors a ON a.parent_page_id = p.id
+        WHERE NOT EXISTS (SELECT 1 FROM page_access stop WHERE stop.page_id = a.ancestor_id)
+      )
+      SELECT p.id,
+        COALESCE(pa.access_level <> 'open' AND a.depth = 0, false) AS "hasDirectRestriction",
+        COALESCE(pa.access_level <> 'open' AND a.depth > 0, false) AS "hasInheritedRestriction",
+        COALESCE(pa.access_level <> 'open', false) AS "hasAnyRestriction",
+        (pa.id IS NULL OR pa.access_level = 'open' OR rights.can_read) AS "canAccess",
+        (pa.id IS NULL OR pa.access_level = 'open' OR rights.can_write) AS "canEdit"
+      FROM pages p
+      LEFT JOIN ancestors a ON a.page_id = p.id
+        AND EXISTS (SELECT 1 FROM page_access rule WHERE rule.page_id = a.ancestor_id)
+      LEFT JOIN page_access pa ON pa.page_id = a.ancestor_id
+      LEFT JOIN LATERAL (
+        SELECT count(*) > 0 AS can_read,
+               COALESCE(bool_or(pp.role = 'writer'), false) AS can_write
+        FROM page_permissions pp WHERE pp.page_access_id = pa.id AND (
+          pp.user_id = ${userId}::uuid OR pp.group_id IN (
+            SELECT group_id FROM group_users WHERE user_id = ${userId}::uuid
+          )
+        )
+      ) rights ON true
+      WHERE p.id = ANY(${pageIds}::uuid[])
+    `.execute(dbOrTx(this.db, trx));
+    return result.rows;
+  }
+
   async canUserAccessPage(
     userId: string,
     pageId: string,
     trx?: KyselyTransaction,
-  ): Promise<boolean> {
-    const { canAccess } = await this.canUserEditPage(userId, pageId, trx);
-    return canAccess;
+  ) {
+    return (await this.canUserEditPage(userId, pageId, trx)).canAccess;
   }
 
-  /**
-   * Check if user can edit a page.
-   * Single query: builds ancestor chain once, checks both traversal and nearest-restricted writer.
-   * - bool_and(pp.id IS NOT NULL): false if any restricted ancestor has no permission (traversal denied)
-   * - array_agg(role ORDER BY depth)[1]: role on the nearest restricted ancestor
-   * - Zero rows (no restricted ancestors): both NULL → defer to space permissions (true)
-   */
   async canUserEditPage(
     userId: string,
     pageId: string,
     trx?: KyselyTransaction,
-  ): Promise<{
-    hasAnyRestriction: boolean;
-    canAccess: boolean;
-    canEdit: boolean;
-  }> {
-    // Permission changes can affect arbitrary descendants and group members.
-    // Read current state rather than serving a stale grant after revocation.
-    const result = await sql<{
-      canAccess: boolean | null;
-      canEdit: boolean | null;
-    }>`
-          WITH RECURSIVE ancestors AS (
-            SELECT id AS ancestor_id, parent_page_id, 0 AS depth
-            FROM pages
-            WHERE id = ${pageId}::uuid
-            UNION ALL
-            SELECT p.id, p.parent_page_id, a.depth + 1
-            FROM pages p
-            JOIN ancestors a ON a.parent_page_id = p.id
-          )
-          SELECT
-            bool_and(pp.id IS NOT NULL) AS "canAccess",
-            -- nearest restricted ancestor's highest role wins (DESC: 'writer' > 'reader', NULLS LAST: no-permission after real roles)
-            (array_agg(pp.role ORDER BY a.depth ASC, pp.role DESC NULLS LAST))[1] = 'writer' AS "canEdit"
-          FROM ancestors a
-          JOIN page_access pa ON pa.page_id = a.ancestor_id
-          LEFT JOIN page_permissions pp ON pp.page_access_id = pa.id
-            AND (
-              pp.user_id = ${userId}::uuid
-              OR pp.group_id IN (
-                SELECT gu.group_id FROM group_users gu WHERE gu.user_id = ${userId}::uuid
-              )
-            )
-        `.execute(dbOrTx(this.db, trx));
-
-    const row = result.rows[0];
-    if (!row || row.canAccess === null) {
-      return { hasAnyRestriction: false, canAccess: true, canEdit: true };
-    }
+  ) {
+    const row = (await this.accessLevels([pageId], userId, trx))[0];
     return {
-      hasAnyRestriction: true,
-      canAccess: row.canAccess,
-      canEdit: row.canAccess && (row.canEdit ?? false),
+      hasAnyRestriction: row?.hasAnyRestriction ?? false,
+      canAccess: row?.canAccess ?? false,
+      canEdit: row?.canEdit ?? false,
     };
   }
 
-  /**
-   * Get user's access level for a page.
-   * Returns:
-   * - hasDirectRestriction: whether this specific page has restrictions
-   * - hasInheritedRestriction: whether any ancestor (not self) has restrictions
-   * - hasAnyRestriction: hasDirectRestriction || hasInheritedRestriction
-   * - canAccess: user has permission on all restricted ancestors (always true if no restrictions)
-   * - canEdit: user has writer on nearest restricted ancestor (always true if no restrictions)
-   */
-  async getUserPageAccessLevel(
-    userId: string,
-    pageId: string,
-  ): Promise<{
-    hasDirectRestriction: boolean;
-    hasInheritedRestriction: boolean;
-    hasAnyRestriction: boolean;
-    canAccess: boolean;
-    canEdit: boolean;
-  }> {
-    const result = await this.db
-      .withRecursive('ancestors', (qb) =>
-        qb
-          .selectFrom('pages')
-          .select([
-            'pages.id as ancestorId',
-            'pages.parentPageId',
-            sql<number>`0`.as('depth'),
-          ])
-          .where('pages.id', '=', pageId)
-          .unionAll((eb) =>
-            eb
-              .selectFrom('pages')
-              .innerJoin('ancestors', 'ancestors.parentPageId', 'pages.id')
-              .select([
-                'pages.id as ancestorId',
-                'pages.parentPageId',
-                sql<number>`ancestors.depth + 1`.as('depth'),
-              ]),
-          ),
-      )
-      .selectFrom('pages')
-      .select((eb) => [
-        // hasDirectRestriction: this page itself has page_access entry
-        eb
-          .case()
-          .when(
-            eb.exists(
-              eb
-                .selectFrom('pageAccess')
-                .select('pageAccess.id')
-                .whereRef('pageAccess.pageId', '=', 'pages.id'),
-            ),
-          )
-          .then(true)
-          .else(false)
-          .end()
-          .as('hasDirectRestriction'),
-        // hasInheritedRestriction: any ancestor (depth > 0) has page_access entry
-        eb
-          .case()
-          .when(
-            eb.exists(
-              eb
-                .selectFrom('ancestors')
-                .innerJoin(
-                  'pageAccess',
-                  'pageAccess.pageId',
-                  'ancestors.ancestorId',
-                )
-                .select('pageAccess.id')
-                .where('ancestors.depth', '>', 0),
-            ),
-          )
-          .then(true)
-          .else(false)
-          .end()
-          .as('hasInheritedRestriction'),
-        // canAccess: no restricted ancestor without ANY permission
-        eb
-          .case()
-          .when(
-            eb.not(
-              eb.exists(
-                eb
-                  .selectFrom('ancestors')
-                  .innerJoin(
-                    'pageAccess',
-                    'pageAccess.pageId',
-                    'ancestors.ancestorId',
-                  )
-                  .leftJoin('pagePermissions', (join) =>
-                    join
-                      .onRef(
-                        'pagePermissions.pageAccessId',
-                        '=',
-                        'pageAccess.id',
-                      )
-                      .on((eb2) =>
-                        eb2.or([
-                          eb2('pagePermissions.userId', '=', userId),
-                          eb2(
-                            'pagePermissions.groupId',
-                            'in',
-                            this.userGroupIdsSubquery(eb2, userId),
-                          ),
-                        ]),
-                      ),
-                  )
-                  .select('pageAccess.pageId')
-                  .where('pagePermissions.id', 'is', null),
-              ),
-            ),
-          )
-          .then(true)
-          .else(false)
-          .end()
-          .as('canAccess'),
-        // canEdit: nearest restricted ancestor determines edit capability
-        eb
-          .case()
-          // traversal denied: any restricted ancestor without any permission
-          .when(
-            eb.exists(
-              eb
-                .selectFrom('ancestors')
-                .innerJoin(
-                  'pageAccess',
-                  'pageAccess.pageId',
-                  'ancestors.ancestorId',
-                )
-                .leftJoin('pagePermissions', (join) =>
-                  join
-                    .onRef('pagePermissions.pageAccessId', '=', 'pageAccess.id')
-                    .on((eb2) =>
-                      eb2.or([
-                        eb2('pagePermissions.userId', '=', userId),
-                        eb2(
-                          'pagePermissions.groupId',
-                          'in',
-                          this.userGroupIdsSubquery(eb2, userId),
-                        ),
-                      ]),
-                    ),
-                )
-                .select('pageAccess.pageId')
-                .where('pagePermissions.id', 'is', null),
-            ),
-          )
-          .then(false)
-          // no restricted ancestors at all → defer to space permissions
-          .when(
-            eb.not(
-              eb.exists(
-                eb
-                  .selectFrom('ancestors')
-                  .innerJoin(
-                    'pageAccess',
-                    'pageAccess.pageId',
-                    'ancestors.ancestorId',
-                  )
-                  .select('pageAccess.id'),
-              ),
-            ),
-          )
-          .then(true)
-          // nearest restricted ancestor has writer for this user
-          .when(
-            eb.exists(
-              eb
-                .selectFrom('pagePermissions')
-                .select('pagePermissions.id')
-                .where('pagePermissions.role', '=', 'writer')
-                .where(
-                  'pagePermissions.pageAccessId',
-                  '=',
-                  sql<string>`(
-                    SELECT pa.id FROM ancestors a_nr
-                    JOIN page_access pa ON pa.page_id = a_nr.ancestor_id
-                    ORDER BY a_nr.depth ASC
-                    LIMIT 1
-                  )`,
-                )
-                .where((eb2) =>
-                  eb2.or([
-                    eb2('pagePermissions.userId', '=', userId),
-                    eb2(
-                      'pagePermissions.groupId',
-                      'in',
-                      this.userGroupIdsSubquery(eb2, userId),
-                    ),
-                  ]),
-                ),
-            ),
-          )
-          .then(true)
-          .else(false)
-          .end()
-          .as('canEdit'),
-      ])
-      .where('pages.id', '=', pageId)
-      .executeTakeFirst();
-
-    const hasDirectRestriction = Boolean(result?.hasDirectRestriction);
-    const hasInheritedRestriction = Boolean(result?.hasInheritedRestriction);
-
+  async getUserPageAccessLevel(userId: string, pageId: string) {
+    const row = (await this.accessLevels([pageId], userId))[0];
     return {
-      hasDirectRestriction,
-      hasInheritedRestriction,
-      hasAnyRestriction: hasDirectRestriction || hasInheritedRestriction,
-      canAccess: Boolean(result?.canAccess),
-      canEdit: Boolean(result?.canEdit),
+      hasDirectRestriction: row?.hasDirectRestriction ?? false,
+      hasInheritedRestriction: row?.hasInheritedRestriction ?? false,
+      hasAnyRestriction: row?.hasAnyRestriction ?? false,
+      canAccess: row?.canAccess ?? false,
+      canEdit: row?.canEdit ?? false,
     };
   }
 
-  /**
-   * Filter a list of page IDs to only those the user can access.
-   * Returns page IDs with their permission level (canEdit).
-   * Single query implementation for efficiency.
-   */
   async filterAccessiblePageIds(opts: {
     pageIds: string[];
     userId: string;
     spaceId?: string;
-  }): Promise<string[]> {
-    const { pageIds, userId, spaceId } = opts;
-    if (pageIds.length === 0) return [];
-
-    if (spaceId) {
-      const hasRestrictions = await this.hasRestrictedPagesInSpace(spaceId);
-      if (!hasRestrictions) {
-        return pageIds;
-      }
-    }
-
-    const results = await this.db
-      .withRecursive('allAncestors', (qb) =>
-        qb
-          .selectFrom('pages')
-          .select([
-            'pages.id as pageId',
-            'pages.id as ancestorId',
-            'pages.parentPageId',
-          ])
-          .where(sql<SqlBool>`pages.id = ANY(${pageIds}::uuid[])`)
-          .unionAll((eb) =>
-            eb
-              .selectFrom('pages')
-              .innerJoin(
-                'allAncestors',
-                'allAncestors.parentPageId',
-                'pages.id',
-              )
-              .select([
-                'allAncestors.pageId',
-                'pages.id as ancestorId',
-                'pages.parentPageId',
-              ]),
-          ),
-      )
-      .selectFrom('pages')
-      .select('pages.id')
-      .where(sql<SqlBool>`pages.id = ANY(${pageIds}::uuid[])`)
-      .where(({ not, exists, selectFrom }) =>
-        not(
-          exists(
-            selectFrom('allAncestors')
-              .innerJoin(
-                'pageAccess',
-                'pageAccess.pageId',
-                'allAncestors.ancestorId',
-              )
-              .leftJoin('pagePermissions', (join) =>
-                join
-                  .onRef('pagePermissions.pageAccessId', '=', 'pageAccess.id')
-                  .on((eb) =>
-                    eb.or([
-                      eb('pagePermissions.userId', '=', userId),
-                      eb(
-                        'pagePermissions.groupId',
-                        'in',
-                        this.userGroupIdsSubquery(eb, userId),
-                      ),
-                    ]),
-                  ),
-              )
-              .select('pageAccess.pageId')
-              .whereRef('allAncestors.pageId', '=', 'pages.id')
-              .where('pagePermissions.id', 'is', null),
-          ),
-        ),
-      )
-      .execute();
-
-    return results.map((r) => r.id);
+  }) {
+    return (await this.accessLevels(opts.pageIds, opts.userId))
+      .filter((row) => row.canAccess)
+      .map((row) => row.id);
   }
 
   async filterAccessiblePageIdsWithPermissions(
     pageIds: string[],
     userId: string,
-  ): Promise<Array<{ id: string; canEdit: boolean }>> {
-    if (pageIds.length === 0) return [];
-
-    const results = await this.db
-      .withRecursive('allAncestors', (qb) =>
-        qb
-          .selectFrom('pages')
-          .select([
-            'pages.id as pageId',
-            'pages.id as ancestorId',
-            'pages.parentPageId',
-            sql<number>`0`.as('depth'),
-          ])
-          .where(sql<SqlBool>`pages.id = ANY(${pageIds}::uuid[])`)
-          .unionAll((eb) =>
-            eb
-              .selectFrom('pages')
-              .innerJoin(
-                'allAncestors',
-                'allAncestors.parentPageId',
-                'pages.id',
-              )
-              .select([
-                'allAncestors.pageId',
-                'pages.id as ancestorId',
-                'pages.parentPageId',
-                sql<number>`all_ancestors.depth + 1`.as('depth'),
-              ]),
-          ),
-      )
-      .selectFrom('pages')
-      .select('pages.id')
-      .select((eb) =>
-        eb
-          .case()
-          // no restricted ancestors for this page → defer to space
-          .when(
-            eb.not(
-              eb.exists(
-                eb
-                  .selectFrom('allAncestors')
-                  .innerJoin(
-                    'pageAccess',
-                    'pageAccess.pageId',
-                    'allAncestors.ancestorId',
-                  )
-                  .select('pageAccess.id')
-                  .whereRef('allAncestors.pageId', '=', 'pages.id'),
-              ),
-            ),
-          )
-          .then(true)
-          // nearest restricted ancestor has writer for this user
-          .when(
-            eb.exists(
-              eb
-                .selectFrom('pagePermissions')
-                .select('pagePermissions.id')
-                .where('pagePermissions.role', '=', 'writer')
-                .where(
-                  'pagePermissions.pageAccessId',
-                  '=',
-                  sql<string>`(
-                    SELECT pa.id FROM all_ancestors aa
-                    JOIN page_access pa ON pa.page_id = aa.ancestor_id
-                    WHERE aa.page_id = pages.id
-                    ORDER BY aa.depth ASC
-                    LIMIT 1
-                  )`,
-                )
-                .where((eb2) =>
-                  eb2.or([
-                    eb2('pagePermissions.userId', '=', userId),
-                    eb2(
-                      'pagePermissions.groupId',
-                      'in',
-                      this.userGroupIdsSubquery(eb2, userId),
-                    ),
-                  ]),
-                ),
-            ),
-          )
-          .then(true)
-          .else(false)
-          .end()
-          .as('canEdit'),
-      )
-      .where(sql<SqlBool>`pages.id = ANY(${pageIds}::uuid[])`)
-      // view filter: no restricted ancestor without any permission
-      .where(({ not, exists, selectFrom }) =>
-        not(
-          exists(
-            selectFrom('allAncestors')
-              .innerJoin(
-                'pageAccess',
-                'pageAccess.pageId',
-                'allAncestors.ancestorId',
-              )
-              .leftJoin('pagePermissions', (join) =>
-                join
-                  .onRef('pagePermissions.pageAccessId', '=', 'pageAccess.id')
-                  .on((eb) =>
-                    eb.or([
-                      eb('pagePermissions.userId', '=', userId),
-                      eb(
-                        'pagePermissions.groupId',
-                        'in',
-                        this.userGroupIdsSubquery(eb, userId),
-                      ),
-                    ]),
-                  ),
-              )
-              .select('pageAccess.pageId')
-              .whereRef('allAncestors.pageId', '=', 'pages.id')
-              .where('pagePermissions.id', 'is', null),
-          ),
-        ),
-      )
-      .execute();
-
-    return results.map((r) => ({ id: r.id, canEdit: Boolean(r.canEdit) }));
+  ) {
+    return (await this.accessLevels(pageIds, userId))
+      .filter((row) => row.canAccess)
+      .map((row) => ({ id: row.id, canEdit: row.canEdit }));
   }
 
   /**
    * Check if a page or any of its ancestors has restrictions.
-   * Used to determine if page-level permission checks are needed.
+   * Public sharing treats a physical restriction anywhere in the branch as a barrier,
+   * even when a child has an internal open rule. Internal ACLs use accessLevels instead.
    */
   async hasRestrictedAncestor(pageId: string): Promise<boolean> {
     const result = await this.db
@@ -873,6 +458,7 @@ export class PagePermissionRepo {
       .selectFrom('ancestors')
       .innerJoin('pageAccess', 'pageAccess.pageId', 'ancestors.ancestorId')
       .select('pageAccess.id')
+      .where('pageAccess.accessLevel', '<>', 'open')
       .executeTakeFirst();
 
     return !!result;
@@ -890,7 +476,8 @@ export class PagePermissionRepo {
             eb
               .selectFrom('pageAccess')
               .select(sql`1`.as('one'))
-              .where('pageAccess.spaceId', '=', spaceId),
+              .where('pageAccess.spaceId', '=', spaceId)
+              .where('pageAccess.accessLevel', '<>', 'open'),
           )
           .as('exists'),
       )
@@ -899,79 +486,53 @@ export class PagePermissionRepo {
     return Boolean(result?.exists);
   }
 
-  /**
-   * Given a list of parent page IDs, return which ones have at least one accessible child.
-   * Efficient batch query for sidebar hasChildren calculation.
-   */
+  /** Independent visible pages below an inaccessible parent appear as sidebar roots. */
+  async getDetachedAccessiblePageIds(spaceId: string, userId: string) {
+    const candidates = await this.db
+      .selectFrom('pages')
+      .innerJoin('pageAccess', 'pageAccess.pageId', 'pages.id')
+      .select(['pages.id', 'pages.parentPageId'])
+      .where('pages.spaceId', '=', spaceId)
+      .where('pages.deletedAt', 'is', null)
+      .where('pages.parentPageId', 'is not', null)
+      .execute();
+    const accessible = new Set(
+      await this.filterAccessiblePageIds({
+        pageIds: [
+          ...new Set(candidates.flatMap((p) => [p.id, p.parentPageId])),
+        ],
+        userId,
+      }),
+    );
+    return candidates
+      .filter((p) => accessible.has(p.id) && !accessible.has(p.parentPageId))
+      .map((p) => p.id);
+  }
+
   async getParentIdsWithAccessibleChildren(
     parentIds: string[],
     userId: string,
-  ): Promise<string[]> {
-    if (parentIds.length === 0) return [];
-
-    const results = await this.db
-      .withRecursive('childAncestors', (qb) =>
-        qb
-          .selectFrom('pages as child')
-          .select([
-            'child.id as childId',
-            'child.id as ancestorId',
-            'child.parentPageId as ancestorParentId',
-          ])
-          .where('child.parentPageId', 'in', parentIds)
-          .where('child.deletedAt', 'is', null)
-          .unionAll((eb) =>
-            eb
-              .selectFrom('pages')
-              .innerJoin(
-                'childAncestors',
-                'childAncestors.ancestorParentId',
-                'pages.id',
-              )
-              .select([
-                'childAncestors.childId',
-                'pages.id as ancestorId',
-                'pages.parentPageId as ancestorParentId',
-              ]),
-          ),
-      )
-      .selectFrom('pages as child')
-      .select('child.parentPageId')
-      .distinct()
-      .where('child.parentPageId', 'in', parentIds)
-      .where('child.deletedAt', 'is', null)
-      .where(({ not, exists, selectFrom }) =>
-        not(
-          exists(
-            selectFrom('childAncestors')
-              .innerJoin(
-                'pageAccess',
-                'pageAccess.pageId',
-                'childAncestors.ancestorId',
-              )
-              .leftJoin('pagePermissions', (join) =>
-                join
-                  .onRef('pagePermissions.pageAccessId', '=', 'pageAccess.id')
-                  .on((eb) =>
-                    eb.or([
-                      eb('pagePermissions.userId', '=', userId),
-                      eb(
-                        'pagePermissions.groupId',
-                        'in',
-                        this.userGroupIdsSubquery(eb, userId),
-                      ),
-                    ]),
-                  ),
-              )
-              .select('pageAccess.pageId')
-              .whereRef('childAncestors.childId', '=', 'child.id')
-              .where('pagePermissions.id', 'is', null),
-          ),
-        ),
-      )
+  ) {
+    if (!parentIds.length) return [];
+    const children = await this.db
+      .selectFrom('pages')
+      .select(['id', 'parentPageId'])
+      .where('parentPageId', 'in', parentIds)
+      .where('deletedAt', 'is', null)
       .execute();
-
-    return results.map((r) => r.parentPageId);
+    const accessible = new Set(
+      await this.filterAccessiblePageIds({
+        pageIds: children.map((child) => child.id),
+        userId,
+      }),
+    );
+    return [
+      ...new Set(
+        children
+          .filter((child) => accessible.has(child.id))
+          .map((child) => child.parentPageId),
+      ),
+    ];
   }
 
   /**
@@ -1028,6 +589,7 @@ export class PagePermissionRepo {
         'pageAccess.pageId',
         'descendantAncestors.ancestorId',
       )
+      .where('pageAccess.accessLevel', '<>', 'open')
       .select('descendantAncestors.descendantId')
       .distinct()
       .execute();
@@ -1037,52 +599,25 @@ export class PagePermissionRepo {
 
   /**
    * Given a pageId and a set of candidate userIds, return the subset who can
-   * access the page (have permission on ALL restricted ancestors).
-   * Returns all userIds if the page has no restricted ancestors.
+   * access the page under its nearest explicit rule.
+   * Space membership is enforced by the caller before this page-level filter.
    */
   async getUserIdsWithPageAccess(
     pageId: string,
     userIds: string[],
   ): Promise<string[]> {
-    if (userIds.length === 0) return [];
-
-    const results = await sql<{ userId: string }>`
-      WITH RECURSIVE ancestors AS (
-        SELECT id AS ancestor_id, parent_page_id
-        FROM pages
-        WHERE id = ${pageId}::uuid
-        UNION ALL
-        SELECT p.id, p.parent_page_id
-        FROM pages p
-        JOIN ancestors a ON a.parent_page_id = p.id
-      )
-      SELECT cu.user_id AS "userId"
-      FROM unnest(${userIds}::uuid[]) AS cu(user_id)
-      WHERE NOT EXISTS (
-        SELECT 1
-        FROM ancestors a
-        JOIN page_access pa ON pa.page_id = a.ancestor_id
-        LEFT JOIN page_permissions pp ON pp.page_access_id = pa.id
-          AND (
-            pp.user_id = cu.user_id
-            OR pp.group_id IN (
-              SELECT gu.group_id FROM group_users gu WHERE gu.user_id = cu.user_id
-            )
-          )
-        WHERE pp.id IS NULL
-      )
-    `.execute(this.db);
-
-    return results.rows.map((r) => r.userId);
-  }
-
-  private userGroupIdsSubquery(
-    eb: ExpressionBuilder<any, keyof DB>,
-    userId: string,
-  ) {
-    return eb
-      .selectFrom('groupUsers')
-      .select('groupUsers.groupId')
-      .where('groupUsers.userId', '=', userId);
+    const rule = await this.findEffectivePageAccess(pageId);
+    if (!rule || rule.accessLevel === 'open') return userIds;
+    if (!userIds.length) return [];
+    const rows = await this.db
+      .selectFrom('pagePermissions')
+      .leftJoin('groupUsers', 'groupUsers.groupId', 'pagePermissions.groupId')
+      .select(['pagePermissions.userId', 'groupUsers.userId as groupUserId'])
+      .where('pagePermissions.pageAccessId', '=', rule.pageAccessId)
+      .execute();
+    const allowed = new Set(
+      rows.flatMap((row) => [row.userId, row.groupUserId]),
+    );
+    return userIds.filter((id) => allowed.has(id));
   }
 }

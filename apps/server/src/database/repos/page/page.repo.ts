@@ -607,7 +607,7 @@ export class PageRepo {
               'pages.parentPageId',
               'pages.spaceId',
               'pages.workspaceId',
-              sql<boolean>`page_access.id IS NOT NULL`.as('isRestricted'),
+              sql<boolean>`COALESCE(page_access.access_level <> 'open', false)`.as('isRestricted'),
             ])
             .$if(opts?.includeContent, (qb) => qb.select('pages.content'))
             .where('pages.id', '=', parentPageId)
@@ -626,7 +626,7 @@ export class PageRepo {
                   'p.parentPageId',
                   'p.spaceId',
                   'p.workspaceId',
-                  sql<boolean>`page_access.id IS NOT NULL`.as('isRestricted'),
+                  sql<boolean>`COALESCE(page_access.access_level <> 'open', false)`.as('isRestricted'),
                 ])
                 .$if(opts?.includeContent, (qb) => qb.select('p.content'))
                 .where('p.deletedAt', 'is', null)
@@ -671,7 +671,7 @@ export class PageRepo {
             'pages.parentPageId',
             'pages.spaceId',
             'pages.workspaceId',
-            sql<boolean>`page_access.id IS NOT NULL`.as('isRestricted'),
+            sql<boolean>`COALESCE(page_access.access_level <> 'open', false)`.as('isRestricted'),
           ])
           .where('pages.spaceId', '=', spaceId)
           .where('pages.parentPageId', 'is', null)
@@ -690,7 +690,7 @@ export class PageRepo {
                 'p.parentPageId',
                 'p.spaceId',
                 'p.workspaceId',
-                sql<boolean>`page_access.id IS NOT NULL`.as('isRestricted'),
+                sql<boolean>`COALESCE(page_access.access_level <> 'open', false)`.as('isRestricted'),
               ])
               .where('p.deletedAt', 'is', null)
               .where('ph.isRestricted', '=', false),
@@ -723,7 +723,8 @@ export class PageRepo {
           exists(
             selectFrom('pageAccess')
               .select('pageAccess.id')
-              .whereRef('pageAccess.pageId', '=', 'pages.id'),
+              .whereRef('pageAccess.pageId', '=', 'pages.id')
+              .where('pageAccess.accessLevel', '<>', 'open'),
           ),
         ),
       )

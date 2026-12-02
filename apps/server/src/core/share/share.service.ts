@@ -21,7 +21,7 @@ import { Node } from '@tiptap/pm/model';
 import { ShareRepo } from '@docmost/db/repos/share/share.repo';
 import { PagePermissionRepo } from '@docmost/db/repos/page/page-permission.repo';
 import { updateAttachmentAttr } from './share.util';
-import { Page } from '@docmost/db/types/entity.types';
+import { Page, Share } from '@docmost/db/types/entity.types';
 import { validate as isValidUUID } from 'uuid';
 import { sql } from 'kysely';
 import { TransclusionService } from '../page/transclusion/transclusion.service';
@@ -40,18 +40,52 @@ export class ShareService {
     private readonly transclusionService: TransclusionService,
   ) {}
 
+  /** Public exceptions apply only to an explicitly published page, never its subtree.
+   * Internal open rules do not make a branch public through a restricted ancestor. */
+  async isPublicShare(
+    share: Pick<
+      Share,
+      | 'pageId'
+      | 'workspaceId'
+      | 'spaceId'
+      | 'allowRestrictedPage'
+      | 'includeSubPages'
+    >,
+    pageId = share.pageId,
+  ): Promise<boolean> {
+    const page = await this.pageRepo.findById(pageId);
+    if (
+      !page ||
+      page.deletedAt ||
+      page.workspaceId !== share.workspaceId ||
+      page.spaceId !== share.spaceId
+    )
+      return false;
+    if (!(await this.isSharingAllowed(share.workspaceId, share.spaceId)))
+      return false;
+    if (share.allowRestrictedPage)
+      return page.id === share.pageId && !share.includeSubPages;
+    return !(await this.pagePermissionRepo.hasRestrictedAncestor(page.id));
+  }
+
+  async allowsRestrictedPublicAttachment(pageId: string, workspaceId: string) {
+    const share = await this.shareRepo.findByPageId(pageId);
+    return (
+      !!share &&
+      share.workspaceId === workspaceId &&
+      share.allowRestrictedPage &&
+      (await this.isPublicShare(share, pageId))
+    );
+  }
+
   async getShareTree(shareId: string, workspaceId: string) {
     const share = await this.shareRepo.findById(shareId);
     if (!share || share.workspaceId !== workspaceId) {
       throw new NotFoundException('Share not found');
     }
 
-    const isRestricted = await this.pagePermissionRepo.hasRestrictedAncestor(
-      share.pageId,
-    );
-    if (isRestricted) {
+    if (!(await this.isPublicShare(share)))
       throw new NotFoundException('Share not found');
-    }
 
     if (share.includeSubPages) {
       const pageTree =
@@ -74,40 +108,60 @@ export class ShareService {
   }) {
     const { authUserId, workspaceId, page, createShareDto } = opts;
 
-    try {
-      const shares = await this.shareRepo.findByPageId(page.id);
-      if (shares) {
-        return shares;
-      }
-
-      return await this.shareRepo.insertShare({
-        key: nanoIdGen().toLowerCase(),
-        pageId: page.id,
-        includeSubPages: createShareDto.includeSubPages ?? false,
-        searchIndexing: createShareDto.searchIndexing ?? false,
-        creatorId: authUserId,
-        spaceId: page.spaceId,
-        workspaceId,
-      });
-    } catch (err) {
-      this.logger.error(err);
-      throw new BadRequestException('Failed to share page');
+    const restricted = await this.pagePermissionRepo.hasRestrictedAncestor(
+      page.id,
+    );
+    if (restricted && !createShareDto.allowRestrictedPage)
+      throw new BadRequestException(
+        'Explicit publication of this restricted page is required',
+      );
+    const exception = restricted && createShareDto.allowRestrictedPage === true;
+    if (exception && createShareDto.includeSubPages)
+      throw new BadRequestException(
+        'A restricted page can only be published without sub-pages',
+      );
+    const data = {
+      includeSubPages: exception
+        ? false
+        : (createShareDto.includeSubPages ?? false),
+      searchIndexing: createShareDto.searchIndexing ?? false,
+      allowRestrictedPage: exception,
+    };
+    const existing = await this.shareRepo.findByPageId(page.id);
+    if (existing) {
+      // Do not change an already active share when retrying publication.
+      if (await this.isPublicShare(existing)) return existing;
+      return this.shareRepo.updateShare(data, existing.id);
     }
+    return this.shareRepo.insertShare({
+      ...data,
+      key: nanoIdGen().toLowerCase(),
+      pageId: page.id,
+      creatorId: authUserId,
+      spaceId: page.spaceId,
+      workspaceId,
+    });
   }
 
   async updateShare(shareId: string, updateShareDto: UpdateShareDto) {
-    try {
-      return this.shareRepo.updateShare(
-        {
-          includeSubPages: updateShareDto.includeSubPages,
-          searchIndexing: updateShareDto.searchIndexing,
-        },
-        shareId,
+    const share = await this.shareRepo.findById(shareId);
+    if (!share) throw new NotFoundException('Share not found');
+    if (!(await this.isSharingAllowed(share.workspaceId, share.spaceId)))
+      throw new BadRequestException('Public sharing is disabled');
+    if (share.allowRestrictedPage && updateShareDto.includeSubPages)
+      throw new BadRequestException(
+        'A restricted page can only be published without sub-pages',
       );
-    } catch (err) {
-      this.logger.error(err);
-      throw new BadRequestException('Failed to update share');
-    }
+    // Enabling an exception requires the explicit create/republish action, not an option update.
+    return this.shareRepo.updateShare(
+      {
+        includeSubPages: share.allowRestrictedPage
+          ? false
+          : updateShareDto.includeSubPages,
+        searchIndexing: updateShareDto.searchIndexing,
+      },
+      shareId,
+    );
   }
 
   async getSharedPage(
@@ -136,13 +190,8 @@ export class ShareService {
       throw new NotFoundException('Shared page not found');
     }
 
-    // Block access to restricted pages
-    const isRestricted = await this.pagePermissionRepo.hasRestrictedAncestor(
-      page.id,
-    );
-    if (isRestricted) {
+    if (!(await this.isPublicShare(share, page.id)))
       throw new NotFoundException('Shared page not found');
-    }
 
     if (includeContent) {
       page.content = await this.updatePublicAttachments(page);
@@ -168,6 +217,7 @@ export class ShareService {
             'shares.id as shareId',
             'shares.key as shareKey',
             'shares.includeSubPages',
+            'shares.allowRestrictedPage',
             'shares.searchIndexing',
             'shares.creatorId',
             'shares.spaceId',
@@ -192,6 +242,7 @@ export class ShareService {
                   's.id as shareId',
                   's.key as shareKey',
                   's.includeSubPages',
+                  's.allowRestrictedPage',
                   's.searchIndexing',
                   's.creatorId',
                   's.spaceId',
@@ -213,7 +264,10 @@ export class ShareService {
       return undefined;
     }
 
-    if ((share.level as number) > 0 && !share.includeSubPages) {
+    if (
+      (share.level as number) > 0 &&
+      (!share.includeSubPages || share.allowRestrictedPage)
+    ) {
       return undefined;
     }
 
@@ -221,6 +275,7 @@ export class ShareService {
       id: share.shareId,
       key: share.shareKey,
       includeSubPages: share.includeSubPages,
+      allowRestrictedPage: share.allowRestrictedPage,
       searchIndexing: share.searchIndexing,
       pageId: share.id,
       creatorId: share.creatorId,
@@ -317,10 +372,7 @@ export class ShareService {
     if (!share || share.workspaceId !== workspaceId) {
       throw new NotFoundException('Share not found');
     }
-    const sharingAllowed = await this.isSharingAllowed(
-      workspaceId,
-      share.spaceId,
-    );
+    const sharingAllowed = await this.isPublicShare(share);
     if (!sharingAllowed) {
       throw new NotFoundException('Share not found');
     }
@@ -358,9 +410,7 @@ export class ShareService {
         const sourceShare = await this.getShareForPage(pageId, workspaceId);
         if (!sourceShare) return null;
         if (!(await isSharingAllowedFor(sourceShare.spaceId))) return null;
-        const restricted =
-          await this.pagePermissionRepo.hasRestrictedAncestor(pageId);
-        if (restricted) return null;
+        if (!(await this.isPublicShare(sourceShare, pageId))) return null;
         return pageId;
       }),
     );

@@ -108,7 +108,7 @@ export class ShareController {
       throw new NotFoundException('Share not found');
     }
 
-    if (await this.pagePermissionRepo.hasRestrictedAncestor(share.pageId)) {
+    if (!(await this.shareService.isPublicShare(share))) {
       throw new NotFoundException('Share not found');
     }
 
@@ -151,7 +151,11 @@ export class ShareController {
 
     await this.pageAccessService.validateCanView(page, user);
 
-    return this.shareService.getShareForPage(page.id, workspace.id);
+    const share = await this.shareService.getShareForPage(page.id, workspace.id);
+    if (!share) return null;
+    const isPublic = await this.shareService.isPublicShare(share, page.id);
+    if (Number(share.level) > 0 && !isPublic) return null;
+    return { ...share, isPublic };
   }
 
   @HttpCode(HttpStatus.OK)
@@ -167,18 +171,8 @@ export class ShareController {
       throw new NotFoundException('Page not found');
     }
 
-    // User must be able to edit the page to create a share
-    //TODO: i dont think this is neccessary if we prevent restricted pages from getting shared
-    // rather, use space level permission and workspace/space level sharing restriction
+    // Publication requires effective edit access to this page.
     await this.pageAccessService.validateCanEdit(page, user);
-
-    // Prevent sharing restricted pages
-    const isRestricted = await this.pagePermissionRepo.hasRestrictedAncestor(
-      page.id,
-    );
-    if (isRestricted) {
-      throw new BadRequestException('Cannot share a restricted page');
-    }
 
     const sharingAllowed = await this.shareService.isSharingAllowed(
       workspace.id,

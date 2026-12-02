@@ -23,6 +23,7 @@ type Member = {
   role: "reader" | "writer";
 };
 type AccessInfo = {
+  level: "inherit" | "open" | "restricted";
   restricted: boolean;
   ancestor: { pageId: string } | null;
   canManage: boolean;
@@ -38,7 +39,7 @@ function InheritedAccess({ pageId }: { pageId: string }) {
   const { data: parent } = usePageQuery({ pageId });
   return (
     <Alert>
-      {t("Access to this page is also restricted by a parent page.")}{" "}
+      {t("This page inherits access from")}{" "}
       {parent && (
         <Anchor
           component={Link}
@@ -79,6 +80,10 @@ export function PageAccessPanel({ pageId }: { pageId: string }) {
       await Promise.all([
         client.invalidateQueries({ queryKey: ["custom-page-access", pageId] }),
         client.invalidateQueries({ queryKey: ["pages"] }),
+        client.invalidateQueries({ queryKey: ["sidebar-pages"] }),
+        client.invalidateQueries({ queryKey: ["root-sidebar-pages"] }),
+        client.invalidateQueries({ queryKey: ["breadcrumbs"] }),
+        client.invalidateQueries({ queryKey: ["share-for-page"] }),
       ]);
     },
     onError: () => setError(true),
@@ -107,8 +112,9 @@ export function PageAccessPanel({ pageId }: { pageId: string }) {
       <Select
         comboboxProps={{ withinPortal: false }}
         label={t("Page access")}
-        value={access.restricted ? "restricted" : "open"}
+        value={access.level}
         data={[
+          { value: "inherit", label: t("Inherit from parent") },
           { value: "open", label: t("Open") },
           { value: "restricted", label: t("Restricted") },
         ]}
@@ -117,7 +123,21 @@ export function PageAccessPanel({ pageId }: { pageId: string }) {
           level && update.mutate({ path: "level", body: { level } })
         }
       />
-      {!access.restricted && (
+      {access.level === "inherit" && (
+        <Text size="sm" c="dimmed">
+          {t(
+            "Uses the nearest parent access rule, or space permissions if none is set.",
+          )}
+        </Text>
+      )}
+      {access.level !== "inherit" && (
+        <Text size="xs" c="dimmed">
+          {t(
+            "This page uses its own access rule. Children inherit it unless they have their own rule.",
+          )}
+        </Text>
+      )}
+      {access.level === "open" && (
         <Text size="sm" c="dimmed">
           {t(
             "All space members can access this page according to their space role.",

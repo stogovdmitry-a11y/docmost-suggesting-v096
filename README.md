@@ -7,8 +7,10 @@ community modification, not an official Docmost release. See
 [SUGGESTING_MVP.md](SUGGESTING_MVP.md) for its behavior and limits.
 
 This version also adds custom page access controls through **Share > Access**.
-Restricted pages use an allowlist of users and groups with view or edit roles;
-public sharing remains in the Publish tab. The Suggesting feature is retained.
+Choose Inherit from parent, Open or Restricted. Own rules override inheritance;
+restricted pages use a user/group allowlist with view or edit roles. The Publish
+tab supports an explicit public link to just one page inside a restricted branch.
+The Suggesting feature is retained.
 See [PAGE_ACCESS.md](PAGE_ACCESS.md) for permission rules, verification and known
 limitations.
 

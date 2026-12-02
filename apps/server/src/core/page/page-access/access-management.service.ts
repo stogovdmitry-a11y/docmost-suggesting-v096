@@ -111,7 +111,7 @@ export class AccessManagementService {
     const page = await this.getPage(pageId, workspaceId);
     await this.access.validateCanView(page, user);
     const direct = await this.permissions.findPageAccessByPageId(page.id);
-    const ancestor = await this.permissions.findRestrictedAncestor(
+    const ancestor = await this.permissions.findEffectivePageAccess(
       page.id,
       true,
     );
@@ -134,8 +134,9 @@ export class AccessManagementService {
           )
         : { items: [], meta: null };
     return {
-      restricted: !!direct,
-      ancestor: ancestor ?? null,
+      level: direct?.accessLevel ?? 'inherit',
+      restricted: direct?.accessLevel === 'restricted',
+      ancestor: !direct ? (ancestor ?? null) : null,
       canManage,
       members,
     };
@@ -145,7 +146,7 @@ export class AccessManagementService {
     pageId: string,
     workspaceId: string,
     user: User,
-    level: 'open' | 'restricted',
+    level: 'inherit' | 'open' | 'restricted',
   ) {
     const page = await this.getPage(pageId, workspaceId);
     await this.requireManager(page, user);
@@ -169,30 +170,32 @@ export class AccessManagementService {
         page.id,
         trx,
       );
-      if (level === 'open' && current) {
+      if (level === 'inherit' && current) {
         await this.permissions.deletePageAccess(page.id, trx);
-      } else if (level === 'restricted' && !current) {
+      } else if (level !== 'inherit' && current?.accessLevel !== level) {
+        if (current) await this.permissions.deletePageAccess(page.id, trx);
         const created = await this.permissions.insertPageAccess(
           {
             pageId: page.id,
             workspaceId,
             spaceId: page.spaceId,
-            accessLevel: 'restricted',
+            accessLevel: level,
             creatorId: user.id,
           },
           trx,
         );
-        await this.permissions.insertPagePermissions(
-          [
-            {
-              pageAccessId: created.id,
-              userId: user.id,
-              role: 'writer',
-              addedById: user.id,
-            },
-          ],
-          trx,
-        );
+        if (level === 'restricted')
+          await this.permissions.insertPagePermissions(
+            [
+              {
+                pageAccessId: created.id,
+                userId: user.id,
+                role: 'writer',
+                addedById: user.id,
+              },
+            ],
+            trx,
+          );
       }
     });
     await this.reconnectSubtree(page.id);
@@ -219,7 +222,8 @@ export class AccessManagementService {
         page.id,
         trx,
       );
-      if (!current) throw new BadRequestException('Page is not restricted');
+      if (current?.accessLevel !== 'restricted')
+        throw new BadRequestException('Page is not restricted');
       const member =
         dto.type === 'user'
           ? await trx

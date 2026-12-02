@@ -349,6 +349,7 @@ export interface PublicSpaces {
 }
 
 export interface Shares {
+  allowRestrictedPage: Generated<boolean>;
   createdAt: Generated<Timestamp>;
   creatorId: string | null;
   deletedAt: Timestamp | null;

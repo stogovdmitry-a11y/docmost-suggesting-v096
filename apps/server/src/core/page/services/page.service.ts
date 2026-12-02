@@ -130,24 +130,27 @@ export class PageService {
       ydoc = createYdocFromJson(prosemirrorJson);
     }
 
-    const page = await this.pageRepo.insertPage({
-      slugId: generateSlugId(),
-      title: createPageDto.title,
-      position: await this.nextPagePosition(
-        createPageDto.spaceId,
-        parentPageId,
-      ),
-      icon: createPageDto.icon,
-      parentPageId: parentPageId,
-      spaceId: createPageDto.spaceId,
-      creatorId: userId,
-      workspaceId: workspaceId,
-      lastUpdatedById: userId,
-      isBase,
-      content,
-      textContent,
-      ydoc,
-    }, trx);
+    const page = await this.pageRepo.insertPage(
+      {
+        slugId: generateSlugId(),
+        title: createPageDto.title,
+        position: await this.nextPagePosition(
+          createPageDto.spaceId,
+          parentPageId,
+        ),
+        icon: createPageDto.icon,
+        parentPageId: parentPageId,
+        spaceId: createPageDto.spaceId,
+        creatorId: userId,
+        workspaceId: workspaceId,
+        lastUpdatedById: userId,
+        isBase,
+        content,
+        textContent,
+        ydoc,
+      },
+      trx,
+    );
 
     if (trx) {
       // Add the watcher inside the caller's transaction so the async worker
@@ -319,7 +322,18 @@ export class PageService {
     if (pageId) {
       query = query.where('parentPageId', '=', pageId);
     } else {
-      query = query.where('parentPageId', 'is', null);
+      const detached = userId
+        ? await this.pagePermissionRepo.getDetachedAccessiblePageIds(
+            spaceId,
+            userId,
+          )
+        : [];
+      query = query.where((eb) =>
+        eb.or([
+          eb('parentPageId', 'is', null),
+          ...(detached.length ? [eb('id', 'in', detached)] : []),
+        ]),
+      );
     }
 
     const result = await executeWithCursorPagination(query, {
@@ -392,6 +406,11 @@ export class PageService {
       }
     }
 
+    if (!pageId)
+      result.items = result.items.map((item) => ({
+        ...item,
+        parentPageId: null,
+      }));
     return result;
   }
 
@@ -844,10 +863,7 @@ export class PageService {
     }
 
     await executeTx(this.db, async (trx) => {
-      await this.pageRepo.lockPageHierarchySpaces(
-        [movedPage.spaceId],
-        trx,
-      );
+      await this.pageRepo.lockPageHierarchySpaces([movedPage.spaceId], trx);
 
       const currentPage = await this.pageRepo.findById(dto.pageId, { trx });
       if (!currentPage || currentPage.deletedAt) {
@@ -873,11 +889,7 @@ export class PageService {
             throw new NotFoundException('Parent page not found');
           }
           if (
-            await this.pageRepo.isPageDescendant(
-              dto.pageId,
-              parentPage.id,
-              trx,
-            )
+            await this.pageRepo.isPageDescendant(dto.pageId, parentPage.id, trx)
           ) {
             throw new BadRequestException(
               'A page cannot be moved under its descendant',
@@ -898,7 +910,7 @@ export class PageService {
     });
   }
 
-  async getPageBreadCrumbs(childPageId: string) {
+  async getPageBreadCrumbs(childPageId: string, userId: string) {
     const ancestors = await this.db
       .withRecursive('page_ancestors', (db) =>
         db
@@ -949,7 +961,26 @@ export class PageService {
       )
       .execute();
 
-    return ancestors.reverse();
+    const visible = new Set(
+      await this.pagePermissionRepo.filterAccessiblePageIds({
+        pageIds: ancestors.map((p) => p.id),
+        userId,
+      }),
+    );
+    const parentsWithChildren = new Set(
+      await this.pagePermissionRepo.getParentIdsWithAccessibleChildren(
+        [...visible],
+        userId,
+      ),
+    );
+    return ancestors
+      .reverse()
+      .filter((p) => visible.has(p.id))
+      .map((p) => ({
+        ...p,
+        parentPageId: visible.has(p.parentPageId) ? p.parentPageId : null,
+        hasChildren: parentsWithChildren.has(p.id),
+      }));
   }
 
   async getRecentSpacePages(

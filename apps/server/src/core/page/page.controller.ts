@@ -755,6 +755,6 @@ export class PageController {
 
     await this.pageAccessService.validateCanView(page, user);
 
-    return this.pageService.getPageBreadCrumbs(page.id);
+    return this.pageService.getPageBreadCrumbs(page.id, user.id);
   }
 }

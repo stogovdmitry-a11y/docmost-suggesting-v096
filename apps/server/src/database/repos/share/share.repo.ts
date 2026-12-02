@@ -27,6 +27,7 @@ export class ShareRepo {
     'key',
     'pageId',
     'includeSubPages',
+    'allowRestrictedPage',
     'searchIndexing',
     'creatorId',
     'spaceId',

@@ -5,6 +5,7 @@ export interface IShare {
   key: string;
   pageId: string;
   includeSubPages: boolean;
+  allowRestrictedPage: boolean;
   searchIndexing: boolean;
   creatorId: string;
   spaceId: string;
@@ -45,6 +46,7 @@ export interface ISharedPage extends IShare {
 }
 
 export interface IShareForPage extends IShare {
+  isPublic: boolean;
   level: number;
   sharedPage: ISharePage;
 }
@@ -57,6 +59,7 @@ interface ISharePage {
 }
 
 export interface ICreateShare {
+  allowRestrictedPage?: boolean;
   pageId?: string;
   includeSubPages?: boolean;
   searchIndexing?: boolean;

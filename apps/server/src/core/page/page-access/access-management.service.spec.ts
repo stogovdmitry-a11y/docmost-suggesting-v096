@@ -51,7 +51,7 @@ describe('AccessManagementService', () => {
 
   it('creates a restriction and grants the creator writer access', async () => {
     permissions.findPageAccessByPageId.mockResolvedValue(undefined);
-    permissions.insertPageAccess.mockResolvedValue({ id: 'access' });
+    permissions.insertPageAccess.mockResolvedValue({ id: 'access', accessLevel: 'restricted' });
     await service.setLevel(page.id, page.workspaceId, user, 'restricted');
     expect(permissions.insertPagePermissions).toHaveBeenCalledWith(
       [
@@ -67,7 +67,7 @@ describe('AccessManagementService', () => {
   });
 
   it('refuses to remove the last writer', async () => {
-    permissions.findPageAccessByPageId.mockResolvedValue({ id: 'access' });
+    permissions.findPageAccessByPageId.mockResolvedValue({ id: 'access', accessLevel: 'restricted' });
     permissions.findPagePermissionByUserId.mockResolvedValue({
       role: 'writer',
     });

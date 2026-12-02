@@ -49,6 +49,7 @@ import {
 import WorkspaceAbilityFactory from '../casl/abilities/workspace-ability.factory';
 import { PageRepo } from '@docmost/db/repos/page/page.repo';
 import { AttachmentRepo } from '@docmost/db/repos/attachment/attachment.repo';
+import { ShareService } from '../share/share.service';
 import { PagePermissionRepo } from '@docmost/db/repos/page/page-permission.repo';
 import { validate as isValidUUID } from 'uuid';
 import { EnvironmentService } from '../../integrations/environment/environment.service';
@@ -86,6 +87,7 @@ export class AttachmentController {
     private readonly domainService: DomainService,
     private readonly pagePermissions: PagePermissionRepo,
     @Inject(AUDIT_SERVICE) private readonly auditService: IAuditService,
+    private readonly shares: ShareService,
   ) {}
 
   @UseGuards(JwtAuthGuard)
@@ -266,7 +268,13 @@ export class AttachmentController {
 
     // A public token issued before an ancestor became restricted must not
     // continue to expose its attachment after the change.
-    if (await this.pagePermissions.hasRestrictedAncestor(attachment.pageId)) {
+    if (
+      (await this.pagePermissions.hasRestrictedAncestor(attachment.pageId)) &&
+      !(await this.shares.allowsRestrictedPublicAttachment(
+        attachment.pageId,
+        workspace.id,
+      ))
+    ) {
       throw new NotFoundException('File not found');
     }
 

@@ -1,5 +1,6 @@
 import {
   ActionIcon,
+  Alert,
   Anchor,
   Button,
   Group,
@@ -64,7 +65,7 @@ export default function ShareModal({
 
   const [isPagePublic, setIsPagePublic] = useState<boolean>(false);
   useEffect(() => {
-    if (share) {
+    if (share?.isPublic) {
       setIsPagePublic(true);
     } else {
       setIsPagePublic(false);
@@ -79,7 +80,8 @@ export default function ShareModal({
       if (value) {
         await createShareMutation.mutateAsync({
           pageId: pageId,
-          includeSubPages: true,
+          includeSubPages: false,
+          allowRestrictedPage: true,
           searchIndexing: false,
         });
       } else if (share && share.id) {
@@ -223,13 +225,30 @@ export default function ShareModal({
             </div>
             <Switch
               onChange={handleChange}
-              defaultChecked={isPagePublic}
-              disabled={readOnly}
+              checked={isPagePublic}
+              disabled={
+                readOnly ||
+                createShareMutation.isPending ||
+                deleteShareMutation.isPending ||
+                updateShareMutation.isPending
+              }
               size="xs"
             />
           </Group>
 
-          {pageIsShared && (
+          <Text size="xs" c="dimmed" mt="sm">
+            {t(
+              "Publishing makes this page public without opening its parents or siblings. Sub-pages are excluded by default.",
+            )}
+          </Text>
+          {share?.allowRestrictedPage && (
+            <Alert mt="sm">
+              {t(
+                "Only this page is public. Access restrictions on its parents and children remain in effect.",
+              )}
+            </Alert>
+          )}
+          {pageIsShared && isPagePublic && (
             <>
               {shareLink}
               <Group justify="space-between" wrap="nowrap" gap="xl">
@@ -244,7 +263,11 @@ export default function ShareModal({
                   onChange={handleSubPagesChange}
                   checked={share.includeSubPages}
                   size="xs"
-                  disabled={readOnly}
+                  disabled={
+                    readOnly ||
+                    share.allowRestrictedPage ||
+                    updateShareMutation.isPending
+                  }
                 />
               </Group>
               <Group justify="space-between" wrap="nowrap" gap="xl" mt="sm">
@@ -258,7 +281,12 @@ export default function ShareModal({
                   onChange={handleIndexSearchChange}
                   checked={share.searchIndexing}
                   size="xs"
-                  disabled={readOnly}
+                  disabled={
+                    readOnly ||
+                    createShareMutation.isPending ||
+                    deleteShareMutation.isPending ||
+                    updateShareMutation.isPending
+                  }
                 />
               </Group>
             </>

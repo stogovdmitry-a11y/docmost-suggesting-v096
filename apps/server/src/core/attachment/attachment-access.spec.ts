@@ -22,6 +22,7 @@ describe('public attachment after page restriction', () => {
     controller.pagePermissions = {
       hasRestrictedAncestor: jest.fn().mockResolvedValue(true),
     };
+    controller.shares = { allowsRestrictedPublicAttachment: jest.fn().mockResolvedValue(false) };
     controller.sendFileResponse = jest.fn();
     await expect(
       controller.getPublicFile(

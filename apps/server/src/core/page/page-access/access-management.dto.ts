@@ -6,7 +6,10 @@ export class AccessPageDto {
 }
 
 export class AccessLevelDto extends AccessPageDto {
-  @IsIn(['open', 'restricted']) level: 'open' | 'restricted';
+  @IsIn(['inherit', 'open', 'restricted']) level:
+    | 'inherit'
+    | 'open'
+    | 'restricted';
 }
 
 export class AccessMemberDto extends AccessPageDto {
